@@ -1,16 +1,231 @@
 <!DOCTYPE html>
-<html>
+<html lang="es">
 <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Canal Corporativo</title>
   <style>
-    body, html { margin: 0; padding: 0; background: black; overflow: hidden; }
-    video { width: 100vw; height: 100vh; object-fit: cover; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; cursor: none; }
+    #video, #marco { position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0; background: #000; }
+    #video { object-fit: cover; }
+    .oculto { display: none; }
   </style>
 </head>
 <body>
-  <video autoplay loop muted playsinline>
-    <source src="/video.mp4" type="video/mp4">
-    Tu navegador no soporta video HTML5.
-  </video>
+  <video id="video" autoplay muted playsinline preload="auto"></video>
+  <iframe id="marco" class="oculto" allow="autoplay; fullscreen"></iframe>
+
+  <script>
+  // Canal Corporativo HSLM
+  // Todo se controla desde config.json; las TV lo revisan cada minuto.
+  // Escrito en JavaScript antiguo (ES5) para que funcione en navegadores de smart TV viejos.
+  (function () {
+    'use strict';
+
+    var CONFIG_URL    = '/config.json';
+    var CONSULTA_MS   = 60 * 1000;          // cada cuánto se revisa config.json
+    var VIGILANCIA_MS = 15 * 1000;          // cada cuánto se verifica que el video avance
+    var RECARGA_MS    = 6 * 60 * 60 * 1000; // recarga preventiva cada 6 horas (libera memoria de la TV)
+
+    // Se usa solo si la TV no puede leer config.json ni tiene una copia guardada.
+    var CONFIG_INICIAL = {
+      version: 0,
+      modo: 'videos',
+      videos: ['/videos/video1.mp4', '/videos/video2.mp4', '/videos/video3.mp4', '/videos/video4.mp4'],
+      enlace: '',
+      sonido: false
+    };
+
+    var video = document.getElementById('video');
+    var marco = document.getElementById('marco');
+    var config = null;
+    var indice = 0;
+    var ultimoTiempo = -1;
+    var trabados = 0;
+    var fallosSeguidos = 0;
+    var bloqueoPantalla = null;
+
+    // ---------- Configuración ----------
+
+    function normalizar(c) {
+      if (!c || typeof c !== 'object') { return null; }
+      var videos = [];
+      if (c.videos && c.videos.length) {
+        for (var i = 0; i < c.videos.length; i++) {
+          if (typeof c.videos[i] === 'string' && c.videos[i]) { videos.push(c.videos[i]); }
+        }
+      }
+      var modo = (c.modo === 'enlace' || c.modo === 'redirigir') ? c.modo : 'videos';
+      var enlace = typeof c.enlace === 'string' ? c.enlace : '';
+      if (modo !== 'videos' && !enlace) { modo = 'videos'; }
+      if (modo === 'videos' && !videos.length) { return null; }
+      return { version: c.version || 0, modo: modo, videos: videos, enlace: enlace, sonido: c.sonido === true };
+    }
+
+    function firma(c) {
+      return c ? JSON.stringify([c.modo, c.videos, c.enlace, c.sonido]) : '';
+    }
+
+    function obtenerConfig(cb) {
+      var listo = false;
+      function fin(r) { if (!listo) { listo = true; cb(r); } }
+      try {
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', CONFIG_URL + '?t=' + new Date().getTime(), true);
+        xhr.timeout = 10000;
+        xhr.onload = function () {
+          if (xhr.status === 200) {
+            try { fin(normalizar(JSON.parse(xhr.responseText))); } catch (e) { fin(null); }
+          } else { fin(null); }
+        };
+        xhr.onerror = function () { fin(null); };
+        xhr.ontimeout = function () { fin(null); };
+        xhr.send();
+      } catch (e) { fin(null); }
+    }
+
+    function guardar(c) {
+      try { localStorage.setItem('hslm_config', JSON.stringify(c)); } catch (e) {}
+    }
+
+    function leerGuardada() {
+      try { return normalizar(JSON.parse(localStorage.getItem('hslm_config'))); } catch (e) { return null; }
+    }
+
+    // Recarga la página solo si hay red; si no, la TV quedaría en una página de error.
+    function recargarSiHayRed() {
+      obtenerConfig(function (c) {
+        if (c) { window.location.reload(); }
+        else { setTimeout(recargarSiHayRed, 5 * 60 * 1000); }
+      });
+    }
+
+    // ---------- Modos ----------
+
+    function aplicar(c) {
+      config = c;
+      if (c.modo === 'redirigir') {
+        // Abandona esta página: la TV deja de obedecer config.json hasta que alguien vuelva a abrir hslm.vercel.app.
+        window.location.href = c.enlace;
+      } else if (c.modo === 'enlace') {
+        mostrarEnlace(c.enlace);
+      } else {
+        mostrarVideos();
+      }
+    }
+
+    function mostrarEnlace(url) {
+      try { video.pause(); } catch (e) {}
+      video.removeAttribute('src');
+      try { video.load(); } catch (e) {}
+      video.className = 'oculto';
+      if (marco.getAttribute('src') !== url) { marco.setAttribute('src', url); }
+      marco.className = '';
+    }
+
+    function mostrarVideos() {
+      marco.className = 'oculto';
+      marco.setAttribute('src', 'about:blank');
+      video.className = '';
+      indice = 0;
+      fallosSeguidos = 0;
+      reproducir();
+    }
+
+    // ---------- Reproducción ----------
+
+    function reproducir() {
+      var lista = config.videos;
+      if (indice >= lista.length) { indice = 0; }
+      trabados = 0;
+      ultimoTiempo = -1;
+      video.loop = (lista.length === 1);
+      video.muted = !config.sonido;
+      video.src = lista[indice];
+      try { video.load(); } catch (e) {}
+      intentarPlay();
+    }
+
+    function intentarPlay() {
+      try {
+        var p = video.play();
+        if (p && typeof p.then === 'function') {
+          p.then(null, function () {
+            // Si el navegador bloquea el audio, reproduce en silencio.
+            if (!video.muted) { video.muted = true; try { video.play(); } catch (e) {} }
+          });
+        }
+      } catch (e) {}
+    }
+
+    function siguiente() {
+      indice = (indice + 1) % config.videos.length;
+      reproducir();
+    }
+
+    video.addEventListener('ended', function () {
+      if (config && config.modo === 'videos' && !video.loop) { siguiente(); }
+    });
+
+    video.addEventListener('playing', function () { fallosSeguidos = 0; });
+
+    video.addEventListener('error', function () {
+      if (!config || config.modo !== 'videos' || !video.getAttribute('src')) { return; }
+      fallosSeguidos++;
+      if (fallosSeguidos >= config.videos.length * 2) {
+        // Ningún video carga (probablemente sin red): reintenta en 1 minuto.
+        fallosSeguidos = 0;
+        setTimeout(reproducir, 60 * 1000);
+      } else {
+        setTimeout(siguiente, 3000);
+      }
+    });
+
+    // Si el video se congela, reintenta; si sigue congelado, pasa al siguiente.
+    function vigilar() {
+      if (!config || config.modo !== 'videos') { return; }
+      if (video.paused) { intentarPlay(); }
+      if (video.currentTime === ultimoTiempo) { trabados++; } else { trabados = 0; }
+      ultimoTiempo = video.currentTime;
+      if (trabados === 2) { reproducir(); }
+      else if (trabados >= 4) { siguiente(); }
+    }
+
+    // ---------- Control remoto ----------
+
+    function revisar() {
+      pedirPantallaActiva();
+      obtenerConfig(function (c) {
+        if (!c) { return; } // sin red: sigue con lo que tiene
+        guardar(c);
+        if (config && c.version !== config.version) { window.location.reload(); return; }
+        if (firma(c) !== firma(config)) { aplicar(c); }
+      });
+    }
+
+    // Evita que la pantalla se apague (solo en navegadores que lo soportan).
+    function pedirPantallaActiva() {
+      try {
+        if (navigator.wakeLock && !bloqueoPantalla) {
+          navigator.wakeLock.request('screen').then(function (b) {
+            bloqueoPantalla = b;
+            b.addEventListener('release', function () { bloqueoPantalla = null; });
+          }, function () {});
+        }
+      } catch (e) {}
+    }
+
+    // ---------- Inicio ----------
+
+    obtenerConfig(function (c) {
+      if (c) { guardar(c); }
+      aplicar(c || leerGuardada() || CONFIG_INICIAL);
+      pedirPantallaActiva();
+      setInterval(revisar, CONSULTA_MS);
+      setInterval(vigilar, VIGILANCIA_MS);
+      setTimeout(recargarSiHayRed, RECARGA_MS);
+    });
+  })();
+  </script>
 </body>
 </html>

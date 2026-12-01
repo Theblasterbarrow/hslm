@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "modo": "videos",
+  "videos": [
+    "/videos/video1.mp4",
+    "/videos/video2.mp4",
+    "/videos/video3.mp4",
+    "/videos/video4.mp4"
+  ],
+  "enlace": "https://otro-enlace.vercel.app",
+  "sonido": false
+}
